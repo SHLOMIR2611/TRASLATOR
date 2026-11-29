@@ -179,7 +179,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const APP_VERSION = 112;   // raise by 1 on every update
+const APP_VERSION = 113;   // raise by 1 on every update
 $('ver').textContent = 'גרסה ' + APP_VERSION;
 const LANGS = [
   { code: 'en', name: 'English', label: 'אנגלית', dir: 'ltr', speech: 'en-US', google: 'en', full: 'English' },
@@ -487,9 +487,14 @@ function remainderAfter(fin, early) {
 // The words said after the part that was already translated early (by position, keeps the original spelling).
 // On iPad Safari a result can keep growing for minutes without becoming final, so this keeps every request short.
 function newPart(text, early) {
-  if (!early) return text.trim();
-  const t = text.trim().split(/\s+/), n = early.trim().split(/\s+/).length;
-  return t.length > n ? t.slice(n).join(' ') : '';
+  const t = text.trim().split(/\s+/).filter(w => words(w).length);
+  if (!early) return t.join(' ');
+  const e = words(early), f = t.map(w => words(w).join(' '));
+  let i = 0; while (i < e.length && i < f.length && f[i] === e[i]) i++;
+  // Same start as the part already translated: only the new words.
+  // Otherwise Safari began a new sentence (it often does after a pause): the whole text is new.
+  if (i >= Math.max(1, e.length - 1)) return t.slice(e.length).join(' ');
+  return t.join(' ');
 }
 const sameText = (a, b) => !!b && a.replace(/[\s.,!?،。]/g, '').toLowerCase() === b.replace(/[\s.,!?،。]/g, '').toLowerCase();
 let rec = null, listening = false, micStream = null, wakeLock = null;
