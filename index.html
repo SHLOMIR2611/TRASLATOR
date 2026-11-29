@@ -179,7 +179,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const APP_VERSION = 111;   // raise by 1 on every update
+const APP_VERSION = 112;   // raise by 1 on every update
 $('ver').textContent = 'גרסה ' + APP_VERSION;
 const LANGS = [
   { code: 'en', name: 'English', label: 'אנגלית', dir: 'ltr', speech: 'en-US', google: 'en', full: 'English' },
@@ -274,13 +274,35 @@ function translateFree(text, to, from) {
   if (trCache.size > 200) trCache.delete(trCache.keys().next().value);
   return p;
 }
-async function translateFreeRaw(text, to, from) {
-  try { return await translateGoogle(text, to, from); }
-  catch (e1) {
-    console.warn('Google failed, trying backup:', e1.message);
-    try { return await translateMyMemory(text, to, from); }
-    catch (e2) { throw new Error(e1.message + ' / ' + e2.message); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Long text is cut into pieces of up to ~450 characters (at sentence ends or spaces),
+// so no request is ever too long for Google or the backup engine.
+function chunks(text, max = 450) {
+  const out = []; let t = text.trim();
+  while (t.length > max) {
+    let cut = Math.max(t.lastIndexOf('. ', max), t.lastIndexOf('? ', max), t.lastIndexOf('! ', max), t.lastIndexOf(', ', max));
+    if (cut < max * .5) cut = t.lastIndexOf(' ', max);
+    if (cut < 1) cut = max;
+    out.push(t.slice(0, cut + 1).trim()); t = t.slice(cut + 1).trim();
   }
+  if (t) out.push(t);
+  return out;
+}
+async function translateFreeRaw(text, to, from) {
+  const parts = chunks(text);
+  const res = await Promise.all(parts.map(p => translateOne(p, to, from)));
+  return res.join(' ');
+}
+// Google, a quick second try, the backup engine, then one more Google try after a short pause.
+// Only if all of them fail is an error reported.
+async function translateOne(text, to, from) {
+  let err;
+  for (const [engine, wait] of [[translateGoogle, 0], [translateGoogle, 400], [translateMyMemory, 0], [translateGoogle, 1500]]) {
+    if (wait) await sleep(wait);
+    try { return await engine(text, to, from); }
+    catch (e) { err = e; console.warn('translate retry:', e.message); }
+  }
+  throw err;
 }
 
 async function translateClaude(text, codes, from) {
@@ -319,18 +341,24 @@ function targetsFor(from) {
 }
 
 // ---- live preview while still speaking (Google only, fast) ----
-let previewTimer = null, previewSeq = 0, finalSeq = 0;
+let previewTimer = null, previewSeq = 0, finalSeq = 0, previewBusy = false, previewNext = '';
 function previewTranslate(text) {
   clearTimeout(previewTimer);
   previewTimer = setTimeout(async () => {
+    if (previewBusy) { previewNext = text; return; }   // one preview at a time: fewer requests, no blocking by Google
+    previewBusy = true;
     const from = inputLang, seq = ++previewSeq, codes = targetsFor(from);
     try {
       const out = {};
       await Promise.all(codes.map(async c => { out[c] = await translateFree(text, c, from); }));
       if (seq !== previewSeq || finalSeq > 0 && seq < finalSeq) return;   // stale
-      codes.forEach(c => { const el = $('cur-' + c); if (el) { el.innerHTML = `<span class="interim">${out[c]}</span>`; pin(el); } });
+      codes.forEach(c => { const el = $('cur-' + c); if (el) { el.innerHTML = `<span class="interim">${esc(out[c])}</span>`; pin(el); } });
     } catch (e) {}
-  }, 120);
+    finally {
+      previewBusy = false;
+      if (previewNext) { const t = previewNext; previewNext = ''; previewTranslate(t); }
+    }
+  }, 250);
 }
 
 // ---- transcript (full Hebrew log + translations) ----
@@ -439,8 +467,8 @@ async function handleFinal(text) {
     codes.forEach(c => { const el = $('cur-' + c); if (el) { el.textContent = t[c] || ''; pin(el); } });
   } catch (e) {
     addToTranscript(entry);
-    codes.forEach(c => { const el = $('cur-' + c); if (el) el.textContent = 'שגיאת תרגום: ' + e.message; });
-    $('status').textContent = 'שגיאת תרגום: ' + e.message + ' — בדוק חיבור לאינטרנט';
+    // keep whatever is on screen and keep listening; the next sentence is tried again as usual
+    $('status').textContent = 'משפט אחד לא תורגם (' + e.message + '). ממשיך להקשיב — אם זה חוזר, בדוק חיבור לאינטרנט.';
     console.error(e);
   }
 }
@@ -455,6 +483,13 @@ function remainderAfter(fin, early) {
   let i = 0; while (i < e.length && i < f.length && f[i] === e[i]) i++;
   if (i >= Math.max(1, e.length - 1)) return f.slice(e.length).join(' ');   // same start: keep only the new words
   return sameText(fin, early) ? '' : fin;                                     // the browser rewrote it: use its version
+}
+// The words said after the part that was already translated early (by position, keeps the original spelling).
+// On iPad Safari a result can keep growing for minutes without becoming final, so this keeps every request short.
+function newPart(text, early) {
+  if (!early) return text.trim();
+  const t = text.trim().split(/\s+/), n = early.trim().split(/\s+/).length;
+  return t.length > n ? t.slice(n).join(' ') : '';
 }
 const sameText = (a, b) => !!b && a.replace(/[\s.,!?،。]/g, '').toLowerCase() === b.replace(/[\s.,!?،。]/g, '').toLowerCase();
 let rec = null, listening = false, micStream = null, wakeLock = null;
@@ -505,14 +540,16 @@ function makeRec() {
     if (interim) {
       const snap = interim;
       stableTimer = setTimeout(() => {
+        const part = newPart(snap, committed); // only the words not translated yet
         committed = snap;                      // the browser's final for this text will be skipped
-        handleFinal(snap);
+        if (part) handleFinal(part);
       }, EARLY_MS);
     }
-    if (interim) {
+    const fresh = interim ? newPart(interim, committed) : '';
+    if (fresh) {
       const src = $('cur-' + inputLang);
-      if (src) { src.innerHTML = `<span class="interim">${esc(interim)}</span>`; pin(src); }
-      previewTranslate(interim);
+      if (src) { src.innerHTML = `<span class="interim">${esc(fresh)}</span>`; pin(src); }
+      previewTranslate(fresh);
     }
   };
   rec.onerror = ev => {
