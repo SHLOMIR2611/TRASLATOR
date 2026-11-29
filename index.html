@@ -81,7 +81,9 @@
   .current { font-size: calc(var(--txt) * 1.2); line-height: 1.3; font-weight: 600; min-height: 1.3em; overflow-y: auto; flex: 1 1 auto; }
   .history { margin-top: auto; display: flex; flex-direction: column; gap: 8px; font-size: calc(var(--txt) * .5); line-height: 1.5; color: var(--ink-dim);
              overflow-y: auto; max-height: 38%; flex-shrink: 0; }
-  .history { display: none !important; }   /* v111: only the latest translation is shown */
+  /* v115: under the translation, only the previous line, in small letters */
+  .history { max-height: none; overflow: hidden; }
+  .history p { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .history p { margin: 0; background: var(--well); border-radius: 14px; padding: 9px 14px; box-shadow: inset 0 1px 2px rgba(15,23,42,.07); }
   .history:empty { display: none; }
   .interim { color: var(--ink-soft); font-weight: 500; }
@@ -180,7 +182,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const APP_VERSION = 114;   // raise by 1 on every update
+const APP_VERSION = 115;   // raise by 1 on every update
 $('ver').textContent = 'גרסה ' + APP_VERSION;
 const LANGS = [
   { code: 'en', name: 'English', label: 'אנגלית', dir: 'ltr', speech: 'en-US', google: 'en', full: 'English' },
@@ -468,27 +470,28 @@ function pin(el) {
   el.scrollTop = el.scrollHeight;
 }
 function pushHistory(code, text) {
-  return;   // v111: no history under the translation, only the latest line
+  // only the previous line is kept, in small letters under the current translation
   const h = $('hist-' + code); if (!h) return;
-  const p = document.createElement('p'); p.textContent = text;
-  h.prepend(p);
-  while (h.children.length > 20) h.lastChild.remove();   // keep the page light during long sessions
+  if (!text) { h.textContent = ''; return; }
+  h.innerHTML = '<p></p>'; h.firstChild.textContent = text;
+  const c = $('cur-' + code); if (c) pin(c);   // the card got a bit smaller: refit the current text
 }
 
 
+const lastLine = {};   // the last finished translation per language
 async function handleFinal(text) {
   text = text.trim(); if (!text) return;
   const from = inputLang, codes = targetsFor(from);
   clearTimeout(previewTimer); finalSeq = ++previewSeq;
   const src = $('cur-' + from); if (src) { src.textContent = text; pin(src); }
-  if (from !== 'he') pushHistory(from, text);
+  if (from !== 'he') { pushHistory(from, lastLine[from] || ''); lastLine[from] = text; }
   const entry = { time: new Date(), lang: from, he: from === 'he' ? text : '…', tr: { [from]: text } };
   try {
     const t = await translate(text, codes, from);
     Object.assign(entry.tr, t);
     if (from !== 'he') entry.he = t.he || '';
     addToTranscript(entry);
-    codes.forEach(c => { const el = $('cur-' + c); if (el) { el.textContent = t[c] || ''; pin(el); } });
+    codes.forEach(c => { const el = $('cur-' + c); if (!el) return; pushHistory(c, lastLine[c] || ''); lastLine[c] = t[c] || ''; el.textContent = lastLine[c]; pin(el); });
   } catch (e) {
     addToTranscript(entry);
     // keep whatever is on screen and keep listening; the next sentence is tried again as usual
@@ -674,6 +677,7 @@ $('toggle').onclick = () => listening ? stop() : start();
 $('clear').onclick = () => {
   if (transcript.length && !confirm('לנקות את המסך ואת התמלול המלא? (מומלץ לייצא ל‑Word קודם)')) return;
   document.querySelectorAll('.current, .history').forEach(el => el.textContent = '');
+  for (const k in lastLine) delete lastLine[k];
   clearTranscript();
 };
 
