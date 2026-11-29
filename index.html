@@ -9,6 +9,7 @@
 <title>תרגום חי — עברית ← שפות זרות</title>
 <link rel="preconnect" href="https://translate.googleapis.com" crossorigin>
 <link rel="dns-prefetch" href="https://api.mymemory.translated.net">
+<link rel="dns-prefetch" href="https://clients5.google.com">
 <style>
   :root {
     --bg: #E6EAF0; --panel: #ffffff; --ink: #0F172A; --ink-dim: #475569; --ink-soft: #94A3B8;
@@ -179,7 +180,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const APP_VERSION = 113;   // raise by 1 on every update
+const APP_VERSION = 114;   // raise by 1 on every update
 $('ver').textContent = 'גרסה ' + APP_VERSION;
 const LANGS = [
   { code: 'en', name: 'English', label: 'אנגלית', dir: 'ltr', speech: 'en-US', google: 'en', full: 'English' },
@@ -249,16 +250,32 @@ $('panel-he').onclick = () => setInputLang('he');
 // ---- translation engines ----
 async function translateGoogle(text, to, from) {
   const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' + langOf(from).google + '&tl=' + langOf(to).google + '&dt=t&q=' + encodeURIComponent(text);
-  const res = await fetch(url);
+  const res = await fetchT(url);
   if (!res.ok) throw new Error('Google ' + res.status);
   const data = await res.json();
   return data[0].map(x => x[0]).join('');
+}
+// Second Google address with its own limit, used when the first one blocks the iPad for a while.
+async function translateGoogle2(text, to, from) {
+  const url = 'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=' + langOf(from).google + '&tl=' + langOf(to).google + '&q=' + encodeURIComponent(text);
+  const res = await fetchT(url);
+  if (!res.ok) throw new Error('Google2 ' + res.status);
+  const data = await res.json();
+  const first = data[0];
+  return Array.isArray(first) ? first[0] : String(first);
+}
+// fetch that gives up after a few seconds instead of hanging on a weak connection
+async function fetchT(url, ms = 6000) {
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
+  try { return await fetch(url, { signal: ac.signal }); }
+  catch (e) { throw new Error(e.name === 'AbortError' ? 'timeout' : e.message); }
+  finally { clearTimeout(t); }
 }
 
 // Backup engine (free, no key) used automatically when Google is blocked or fails.
 async function translateMyMemory(text, to, from) {
   const url = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) + '&langpair=' + from + '|' + to;
-  const res = await fetch(url);
+  const res = await fetchT(url);
   if (!res.ok) throw new Error('MyMemory ' + res.status);
   const data = await res.json();
   if (!data.responseData || !data.responseData.translatedText) throw new Error('MyMemory: ' + (data.responseDetails || 'no result'));
@@ -293,16 +310,23 @@ async function translateFreeRaw(text, to, from) {
   const res = await Promise.all(parts.map(p => translateOne(p, to, from)));
   return res.join(' ');
 }
-// Google, a quick second try, the backup engine, then one more Google try after a short pause.
-// Only if all of them fail is an error reported.
+// Three free services. One that fails (Google answers "too many requests" as "Load failed" on Safari)
+// is skipped for a minute, so the next sentence goes straight to one that works.
+// Only if all of them fail twice is an error reported.
+const ENGINES = [['Google', translateGoogle], ['Google2', translateGoogle2], ['MyMemory', translateMyMemory]];
+const downUntil = {};
+const anyDown = () => ENGINES.some(([n]) => downUntil[n] > Date.now());
 async function translateOne(text, to, from) {
-  let err;
-  for (const [engine, wait] of [[translateGoogle, 0], [translateGoogle, 400], [translateMyMemory, 0], [translateGoogle, 1500]]) {
-    if (wait) await sleep(wait);
-    try { return await engine(text, to, from); }
-    catch (e) { err = e; console.warn('translate retry:', e.message); }
+  const errs = [];
+  for (let round = 0; round < 2; round++) {
+    for (const [name, engine] of ENGINES) {
+      if (round === 0 && downUntil[name] > Date.now()) continue;
+      try { const out = await engine(text, to, from); downUntil[name] = 0; return out; }
+      catch (e) { errs.push(name + ': ' + e.message); downUntil[name] = Date.now() + 60000; console.warn('translate', name, e.message); }
+    }
+    if (round === 0) await sleep(800);
   }
-  throw err;
+  throw new Error(errs.join(' / '));
 }
 
 async function translateClaude(text, codes, from) {
@@ -345,6 +369,7 @@ let previewTimer = null, previewSeq = 0, finalSeq = 0, previewBusy = false, prev
 function previewTranslate(text) {
   clearTimeout(previewTimer);
   previewTimer = setTimeout(async () => {
+    if (anyDown()) return;                              // a service is blocking us: save requests for the real sentences
     if (previewBusy) { previewNext = text; return; }   // one preview at a time: fewer requests, no blocking by Google
     previewBusy = true;
     const from = inputLang, seq = ++previewSeq, codes = targetsFor(from);
@@ -355,10 +380,9 @@ function previewTranslate(text) {
       codes.forEach(c => { const el = $('cur-' + c); if (el) { el.innerHTML = `<span class="interim">${esc(out[c])}</span>`; pin(el); } });
     } catch (e) {}
     finally {
-      previewBusy = false;
-      if (previewNext) { const t = previewNext; previewNext = ''; previewTranslate(t); }
+      setTimeout(() => { previewBusy = false; if (previewNext) { const t = previewNext; previewNext = ''; previewTranslate(t); } }, 700);   // at most ~1 preview a second
     }
-  }, 250);
+  }, 500);
 }
 
 // ---- transcript (full Hebrew log + translations) ----
@@ -468,7 +492,7 @@ async function handleFinal(text) {
   } catch (e) {
     addToTranscript(entry);
     // keep whatever is on screen and keep listening; the next sentence is tried again as usual
-    $('status').textContent = 'משפט אחד לא תורגם (' + e.message + '). ממשיך להקשיב — אם זה חוזר, בדוק חיבור לאינטרנט.';
+    $('status').textContent = 'שירותי התרגום לא ענו (' + e.message + '). ממשיך להקשיב. אם זה חוזר בכל משפט, בדוק את האינטרנט באייפד (Wi‑Fi או סלולר).';
     console.error(e);
   }
 }
