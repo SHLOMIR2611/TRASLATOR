@@ -147,6 +147,7 @@
       <option value="claude">מנוע: Claude (דורש מפתח API)</option>
     </select>
     <input id="apikey" type="password" placeholder="מפתח Anthropic API" style="display:none">
+    <button id="check">בדיקת חיבור לתרגום</button>
     <button id="clear">נקה מסך ותמלול</button>
   </div>
 </header>
@@ -182,7 +183,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const APP_VERSION = 115;   // raise by 1 on every update
+const APP_VERSION = 116;   // raise by 1 on every update
 $('ver').textContent = 'גרסה ' + APP_VERSION;
 const LANGS = [
   { code: 'en', name: 'English', label: 'אנגלית', dir: 'ltr', speech: 'en-US', google: 'en', full: 'English' },
@@ -267,7 +268,7 @@ async function translateGoogle2(text, to, from) {
   return Array.isArray(first) ? first[0] : String(first);
 }
 // fetch that gives up after a few seconds instead of hanging on a weak connection
-async function fetchT(url, ms = 6000) {
+async function fetchT(url, ms = 8000) {
   const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
   try { return await fetch(url, { signal: ac.signal }); }
   catch (e) { throw new Error(e.name === 'AbortError' ? 'timeout' : e.message); }
@@ -318,17 +319,41 @@ async function translateFreeRaw(text, to, from) {
 const ENGINES = [['Google', translateGoogle], ['Google2', translateGoogle2], ['MyMemory', translateMyMemory]];
 const downUntil = {};
 const anyDown = () => ENGINES.some(([n]) => downUntil[n] > Date.now());
-async function translateOne(text, to, from) {
-  const errs = [];
-  for (let round = 0; round < 2; round++) {
-    for (const [name, engine] of ENGINES) {
-      if (round === 0 && downUntil[name] > Date.now()) continue;
-      try { const out = await engine(text, to, from); downUntil[name] = 0; return out; }
-      catch (e) { errs.push(name + ': ' + e.message); downUntil[name] = Date.now() + 60000; console.warn('translate', name, e.message); }
-    }
-    if (round === 0) await sleep(800);
+// All three services race: the first one that is not blocked starts at once, the next joins after 1.2 s,
+// the last after 2.4 s, and the first answer wins. A slow or blocked service no longer holds up the sentence.
+function translateOne(text, to, from) {
+  const now = Date.now();
+  const order = ENGINES.filter(([n]) => !(downUntil[n] > now)).concat(ENGINES.filter(([n]) => downUntil[n] > now));
+  return new Promise((resolve, reject) => {
+    const errs = []; let done = false, left = order.length;
+    order.forEach(([name, engine], k) => setTimeout(async () => {
+      if (done) { left--; return; }
+      try { const out = await engine(text, to, from); downUntil[name] = 0; if (!done) { done = true; resolve(out); } }
+      catch (e) {
+        errs.push(name + ': ' + e.message); downUntil[name] = Date.now() + 60000; console.warn('translate', name, e.message);
+        if (--left === 0 && !done) reject(new Error(errs.join(' / ')));
+      }
+    }, k * 1200));
+  });
+}
+
+// ---- connection check: shows which translation services this device can reach ----
+async function checkServices(show) {
+  const res = await Promise.all(ENGINES.map(async ([name, engine]) => {
+    try { await engine('שלום', 'en', 'he'); downUntil[name] = 0; return [name, true, '']; }
+    catch (e) { downUntil[name] = Date.now() + 60000; return [name, false, e.message]; }
+  }));
+  const ok = res.filter(x => x[1]).length;
+  const line = res.map(([n, good, m]) => n + (good ? ' ✓' : ' ✗ (' + m + ')')).join(' · ');
+  if (!ok) {
+    $('warn').textContent = 'האייפד לא מצליח להגיע לאף שירות תרגום: ' + line +
+      '. בדוק שיש אינטרנט (נסה לפתוח אתר אחר), נסה לעבור בין Wi‑Fi לסלולר, ואם יש ‑ כבה "ממסר פרטי של iCloud" או חוסם פרסומות ב‑Safari.';
+    $('warn').style.display = 'block';
+  } else if (show) {
+    $('warn').style.display = 'none';
   }
-  throw new Error(errs.join(' / '));
+  if (show || !ok) $('status').textContent = 'בדיקת חיבור: ' + line;
+  return ok;
 }
 
 async function translateClaude(text, codes, from) {
@@ -545,6 +570,7 @@ async function start() {
     catch (e) { $('status').textContent = 'אין גישה למיקרופון: ' + e.message; return; }
   }
   keepAwake();
+  checkServices(false);   // quietly in the background; warns only if no translation service can be reached
   rec = makeRec();
   goListening();
 }
@@ -674,6 +700,7 @@ function stop() {
   $('status').textContent = 'מושהה.';
 }
 $('toggle').onclick = () => listening ? stop() : start();
+$('check').onclick = () => { $('status').textContent = 'בודק חיבור לשירותי התרגום…'; checkServices(true); };
 $('clear').onclick = () => {
   if (transcript.length && !confirm('לנקות את המסך ואת התמלול המלא? (מומלץ לייצא ל‑Word קודם)')) return;
   document.querySelectorAll('.current, .history').forEach(el => el.textContent = '');
