@@ -183,7 +183,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const APP_VERSION = 116;   // raise by 1 on every update
+const APP_VERSION = 117;   // raise by 1 on every update
 $('ver').textContent = 'גרסה ' + APP_VERSION;
 const LANGS = [
   { code: 'en', name: 'English', label: 'אנגלית', dir: 'ltr', speech: 'en-US', google: 'en', full: 'English' },
@@ -613,7 +613,8 @@ function makeRec() {
   rec.onerror = ev => {
     if (ev.error === 'no-speech' || ev.error === 'aborted') return;   // harmless on Safari
     if (heardOnce && (ev.error === 'not-allowed' || ev.error === 'service-not-allowed' || ev.error === 'audio-capture')) {
-      askTap(); return;   // Safari wants a tap before it reopens the microphone
+      recRunning = false; recStarting = false;
+      setTimeout(tryFresh, 400); return;   // try a new recognizer by itself; the tap button only if that keeps failing
     }
     if (ev.error === 'service-not-allowed' || ev.error === 'not-allowed') {
       stop();
@@ -627,7 +628,7 @@ function makeRec() {
     $('status').textContent = 'שגיאה: ' + ev.error;
   };
   // Safari on iPad stops after every sentence — restart with a short delay (immediate restart throws).
-  rec.onstart = () => { recRunning = true; recStarting = false; heardOnce = true; failedStarts = 0; };
+  rec.onstart = () => { recRunning = true; recStarting = false; heardOnce = true; failedStarts = 0; autoFresh = 0; clearTimeout(freshWatch); };
   rec.onend = () => { recRunning = false; recStarting = false; if (listening) setTimeout(startRec, IS_IOS ? 150 : 0); };
   return rec;
 }
@@ -644,37 +645,45 @@ function goListening() {
 }
 let recRunning = false, recStarting = false, recGuard = null, heardOnce = false, needTap = false, failedStarts = 0;
 // Drop the current recognizer (Safari may never report that it ended) and start a new one at once.
-// If the microphone has not opened after 1.5 seconds, ask for one tap instead of waiting forever.
+// If the microphone has not opened after 2.5 seconds, try another new recognizer (see tryFresh).
 let freshWatch = null;
 function restartFresh(retry) {
   if (rec) { rec.onresult = rec.onerror = rec.onend = rec.onstart = null; try { rec.abort(); } catch (e) {} }
   rec = makeRec();
   recRunning = false; recStarting = true; failedStarts = 0;
   rec.lang = langOf(inputLang).speech;
-  try { rec.start(); } catch (e) { recStarting = false; }
+  try { rec.start(); } catch (e) {}
   clearTimeout(freshWatch);
   freshWatch = setTimeout(() => {
     if (!listening || recRunning) return;
-    if (!retry) restartFresh(true);           // the old microphone was still closing: one more try
-    else { recStarting = false; askTap(); }   // still closed: one tap opens it
-  }, retry ? 1200 : 700);
+    recStarting = false; tryFresh();          // still closed: another new recognizer (a tap only as a last resort)
+  }, 2500);
+}
+// v116: Safari on iPad is often slow to reopen the microphone after each sentence. Before, the page counted
+// that as a failure, started the same recognizer twice (the safety-net timer and the restart raced), and showed
+// "tap to continue" after every few sentences. Now a start in progress is never doubled, a slow start gets
+// a fresh recognizer automatically, and the tap button appears only after 4 automatic attempts in a row fail.
+let startWatch = null, autoFresh = 0;
+function tryFresh() {
+  if (!listening || needTap || recRunning) return;
+  if (++autoFresh > 4) { autoFresh = 0; askTap(); return; }
+  restartFresh();
 }
 function startRec() {
-  if (!rec || !listening || recRunning || needTap) return;
+  if (!rec || !listening || recRunning || recStarting || needTap) return;
   rec.lang = langOf(inputLang).speech;   // picked up on every (re)start, so tapping a panel switches language
   recStarting = true;
   try { rec.start(); }
-  catch (e) {                              // still shutting down: try again shortly, but not forever
+  catch (e) {                              // this recognizer is still closing: a couple of retries, then a new one
     recStarting = false;
-    if (IS_IOS && heardOnce && ++failedStarts >= 4) { askTap(); return; }
-    setTimeout(startRec, 300); return;
+    if (++failedStarts >= 3) { failedStarts = 0; tryFresh(); } else setTimeout(startRec, 300);
+    return;
   }
-  setTimeout(() => {
-    if (recStarting && !recRunning) {        // never started
-      recStarting = false;
-      if (IS_IOS && heardOnce && ++failedStarts >= 2) askTap();
-    }
-  }, 2000);
+  clearTimeout(startWatch);
+  const mine = rec;
+  startWatch = setTimeout(() => {
+    if (rec === mine && recStarting && !recRunning && listening) { recStarting = false; tryFresh(); }   // never opened
+  }, 3000);
 }
 // Safari on iPad sometimes refuses to reopen the microphone without a touch. Then one tap anywhere continues.
 function askTap() {
@@ -686,7 +695,7 @@ function askTap() {
 function resumeFromTap(e) {
   if (!needTap) return;
   e.preventDefault(); e.stopPropagation();
-  needTap = false; failedStarts = 0; $('tapResume').hidden = true;
+  needTap = false; failedStarts = 0; autoFresh = 0; $('tapResume').hidden = true;
   $('status').textContent = 'מקשיב… דבר ב' + langOf(inputLang).label + '.';
   restartFresh();   // a new recognizer, started inside this touch
 }
